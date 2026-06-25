@@ -1,0 +1,23 @@
+## 全局环境变量引入
+python-dotenv
+
+## 关于WebRTC客户端的WebRTC后端，其生态适配aiohttp
+aiortc
+
+aiohttp
+
+## VAD下载与部署
+funasr
+
+modelscope
+
+torch
+
+torchaudio
+
+torchvision
+
+## 关于声卡的控制
+pyaudio
+
+numpy
