@@ -129,3 +129,7 @@ source .venv/bin/activate
 python ./srcs/client.py
 
 ```
+
+### 4. 项目未完成的工作
+
+请参考ToDo.md文件
