@@ -11,8 +11,8 @@ import json
 from datetime import datetime
 from av import AudioResampler
 from aiortc import RTCPeerConnection, RTCSessionDescription
-from srcs.track import AgentQuestionTrack, vad_detect, audio
-from srcs.utils import process_audio_env
+from track import AgentQuestionTrack, vad_detect, audio
+from utils import process_audio_env
 
 
 dotenv.load_dotenv(dotenv.find_dotenv())
