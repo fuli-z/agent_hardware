@@ -127,6 +127,7 @@ copy .env.example .env
 source .venv/bin/activate
 
 python ./srcs/client.py
+PYTHONPATH=$PWD python ./srcs/client.py
 
 ```
 

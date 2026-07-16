@@ -96,6 +96,12 @@ def vad_detect(
         ncpu=1,
     )
     cache = {}
+
+    def reset_vad_cache(reason: str):
+        cache.clear()
+        if ENV.get("VAD_DEBUG", "0").lower() in {"1", "true", "yes"}:
+            print(f"vad_cache reset reason={reason}")
+
     vad_chunk_size = int(ENV["VAD_FRAME_LENGTH"]) * int(ENV["VAD_SAMPLE_RATE"]) // 1000
     stream = audio.open(
         rate=audio_sample_rate,
@@ -167,6 +173,7 @@ def vad_detect(
             and should_ignore_speech_start(vad_rms)
         ):
             segments = []
+            reset_vad_cache("ignored_speech_start")
 
         gate_result = vad_gate.process(data, segments)
         if gate_result.speech_start:
@@ -179,6 +186,7 @@ def vad_detect(
             vad_event.clear()
             if on_speech_end is not None:
                 on_speech_end()
+            reset_vad_cache("speech_end")
 
 
 def process_data_length(input_queue: queue.Queue, output_queue: queue.Queue, stop_event: threading.Event):

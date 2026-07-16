@@ -25,6 +25,21 @@ DEVICE_ID = ENV['DEVICE_ID']
 ## 闂傚倷绀侀幉锛勬暜濡ゅ啯宕查柛宀€鍎戠紞鏍煙閻楀牊绶茬紒鈧畝鍕厸鐎广儱绻愰々顒勬煟閻旂濮囬棁澶愭煠濞村娅呴柍璇茬墦閺岋綁骞橀悷鎵帿闂佹寧绋掗崝娆撶嵁鐎ｎ喗鍊烽柣鎰嚀娴滀即姊绘担鍦菇闁告柨鐬奸埀顒佺煯閸楀啿鐣烽姀銈呂ч柛銉㈡櫇閿?
 audio_sample_rate, audio_format, audio_channels, audio_port, audio_chunk_size = process_audio_env(ENV)
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(str(ENV.get(name, default)).split("#", 1)[0].strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _pcm16_rms(audio_bytes: bytes) -> float:
+    if not audio_bytes:
+        return 0.0
+    audio = numpy.frombuffer(audio_bytes, dtype=numpy.int16)
+    if audio.size == 0:
+        return 0.0
+    return float(numpy.sqrt(numpy.mean(audio.astype(numpy.float32) ** 2)) / 32768.0)
+
 
 class Client:
     def __init__(self,
@@ -56,6 +71,9 @@ class Client:
         self.vad_detect_thread = None
         self.consume_track_task = None
         self.play_audio_thread = None
+        self.play_stop_event = None
+        self.play_data_queue = None
+        self.playback_interrupted = False
         self.dashboard_task = None
 
         ## 缂傚倸鍊烽悞锕€鐣峰Ο琛℃灃闁哄洢鍨归悡婵嗏攽閸屾粠鐒剧紒鈧崒鐐寸厵闁诡垱婢樿闂佹寧绋掗弻銊╂箒濠电姴锕ら崰姘跺磿鎼淬垻绠?
@@ -76,6 +94,11 @@ class Client:
         self.first_frame_come = "0"
         self._loop = None
         self.output_playing_until = 0.0
+        self._latency_lock = threading.Lock()
+        self._latency_turn_id = 0
+        self._pending_latency_turn_id = None
+        self._last_speech_end_at = None
+        self._last_speech_end_wall = None
 
     async def start(self):
         if self._is_running:
@@ -102,6 +125,10 @@ class Client:
         def on_open():
             self.vad_channel_ready.set()
             print("DataChannel opened")
+
+        @self.vad_channel.on("message")
+        def on_message(message):
+            self._handle_control_message(message)
 
         self.peer_connection.addTrack(self.question_track)
 
@@ -140,6 +167,35 @@ class Client:
         self.vad_detect_thread.start()
         self.dashboard_task = asyncio.create_task(self.dashboard())
 
+    @staticmethod
+    def _clear_queue(data_queue):
+        if data_queue is None:
+            return 0
+        dropped = 0
+        while True:
+            try:
+                data_queue.get_nowait()
+                dropped += 1
+            except queue.Empty:
+                return dropped
+
+    def _request_playback_stop(self, reason: str, stop_thread: bool = False):
+        dropped = self._clear_queue(self.play_data_queue)
+        if stop_thread and self.play_stop_event is not None:
+            self.play_stop_event.set()
+        self.output_playing_until = 0.0
+        print(f"local playback interrupt reason={reason} dropped_frames={dropped}")
+
+    def _handle_control_message(self, message):
+        try:
+            payload = json.loads(message) if isinstance(message, str) else {}
+        except json.JSONDecodeError:
+            print(f"ignore non-json control message: {message!r}")
+            return
+        event = payload.get("event") or payload.get("type")
+        if event in {"response_interrupted", "output_interrupted"}:
+            self._request_playback_stop(str(event))
+
     def _send_control_event_threadsafe(self, event_type: str):
         if self._loop is None:
             print(f"control event {event_type} dropped: loop is not ready")
@@ -153,6 +209,38 @@ class Client:
             return
         print(f"send control event {event_type}")
         self.vad_channel.send(json.dumps({"type": event_type}, ensure_ascii=False))
+        if event_type == "speech_end":
+            self._mark_speech_end_sent()
+
+    def _mark_speech_end_sent(self):
+        now = time.monotonic()
+        wall = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        with self._latency_lock:
+            self._latency_turn_id += 1
+            self._pending_latency_turn_id = self._latency_turn_id
+            self._last_speech_end_at = now
+            self._last_speech_end_wall = wall
+        print(f"device_latency speech_end_sent turn_id={self._latency_turn_id} at={wall}")
+
+    def _maybe_log_first_playback_after_speech_end(self, playback_rms: float):
+        min_rms = _env_float("LATENCY_FIRST_AUDIO_MIN_RMS", 0.001)
+        if playback_rms < min_rms:
+            return
+        now = time.monotonic()
+        wall = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        with self._latency_lock:
+            if self._pending_latency_turn_id is None or self._last_speech_end_at is None:
+                return
+            turn_id = self._pending_latency_turn_id
+            speech_end_wall = self._last_speech_end_wall
+            elapsed_ms = (now - self._last_speech_end_at) * 1000.0
+            self._pending_latency_turn_id = None
+        print(
+            "device_latency first_playback_after_speech_end "
+            f"turn_id={turn_id} elapsed_ms={elapsed_ms:.1f} "
+            f"playback_rms={playback_rms:.5f} "
+            f"speech_end_at={speech_end_wall} first_playback_at={wall}"
+        )
 
     def _should_ignore_speech_start(self, vad_rms=None) -> bool:
         is_playing = time.monotonic() < self.output_playing_until
@@ -210,25 +298,21 @@ class Client:
         try:
             while True:
                 await asyncio.sleep(0.001)
-                if (self.vad_event.is_set()) and (not self.play_audio_thread is None):
-                    ## 闂佽崵鍠愮划搴㈡櫠濡ゅ嫨浜规繛锝呴《濠电姷鏁搁崑娑橆嚕鐠轰綍锝夊箳閺冨倻鐓斿銈嗗笒鐎氼參寮查鍕€堕柣鎰硾娴滃綊鏌ｉ悤浣稿⒋闁诡喗顨呴埥澶娾枍椤撗傜盎闁挎洏鍨介、鏃堝礋閸偅銆冮梻浣瑰缁诲倿骞婅箛娑氬彆妞ゆ帊鑳剁粻楣冩煠婵傚壊鏉洪柛銈嗙懃閳规垿顢欑憴鍕彋闂佽鍨伴崯鏉戠暦閻旂⒈鏁嗗ù锝囶焾閺呪晠姊绘担濮愨偓鈧柛瀣崌閺屾盯骞樺Δ鈧崯顖炴偪閸モ晝纾藉ù锝呭閸庡繑銇勯幋鐐茬仼婵″弶鍔曢埞鎴犫偓锝庡亞閸旂兘姊洪幐搴ｇ畵閻庢凹鍣ｉ幃鍧楀礋椤栨稈鎷婚梺鎼炲劵缁茶姤绂嶆ィ鍐╃厽闁绘柨鎲＄壕缁樼箾閺夋垶绌挎い锝夌畺濮婂宕掑顒変淮闂佺锕ラ悧鐘荤嵁閹扮増鐒肩€广儱鎳愰崫妤呮⒑閸涘﹥瀵欓柛鎰ㄦ櫇閺嬪啰绱撻崒娆戭槮妞ゆ垵鎳橀、鏍醇閵忊€冲簥閻庡箍鍎卞ú锕傚磻?
-                    if not _consume_task is None:
-                        _consume_task.cancel()
-                        await _consume_task
-                    print("stopping playback thread")
-                    play_stop_event.set()
-                    self.play_audio_thread.join()
-                    print("playback thread stopped")
-                    self.play_audio_thread = None
-                    pass
-                elif (not self.vad_event.is_set()) and (self.play_audio_thread is None):
-                    ## 闂佽崵鍠愮划搴㈡櫠濡ゅ嫨浜规繛锝呴《婵犵數濮伴崹娲磿閸忕浠堢紒瀣儥濞撳鏌涜椤ㄥ棝寮查鍕€堕柣鎰硾娴滃綊鏌ｉ悤浣稿闁宠棄顦甸獮妯虹暦閸ュ棎鍨介弻锝嗗箠闁告梹鍨甸悾鐑芥倻閽樺）鈺呮煥閺冨浂鍤欏┑鈯欏洦鈷戦梻鍫氭櫈缁€瀣煕閺傝法孝妞ゎ亜鍟村畷绋课旈埀顒傜矆婢舵劖鐓忓┑鐐戝啫顏柡鍡欏█濮婃椽宕烽鈩冾€楅梺鍛娒肩划娆忣嚕椤掍焦濯撮柧蹇氼潐閿涘繘鏌ｉ悩鍏呰埅闁告柨顦靛濠氬Χ婢跺鍙嗗┑鐐村灦椤洭鎮為幖浣圭厱閻庯綆浜濋崳铏圭磼鐎ｎ亷韬€规洖銈告俊鐑芥晜鐠恒劌绗￠梻浣藉吹閸犳劕煤閹寸姷鐭嗗〒姘ｅ亾鐎规洖缍婂畷褰掝敃閿濆懎浼庨梺璇插嚱缂嶅棙绂嶅鍫晪鐟滄棃寮婚悢铏圭＜闁靛繒濮寸粻娲⒑閸濆嫬鈧兘鎳楅崼鏇熷剦妞ゅ繐妫欏畷澶愭煏婵炲灝鐏柣?
-                    self.vad_over_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
-                    data_queue = queue.Queue()
-                    _consume_task = asyncio.create_task(self._consume_track(data_queue))
-                    play_stop_event.clear()
-                    self.play_audio_thread = threading.Thread(target=self.play_audio, args=(data_queue, play_stop_event, ), daemon=True)
-                    self.play_audio_thread.start()
+                if self.vad_event.is_set() and self.play_audio_thread is not None:
+                    if not self.playback_interrupted:
+                        self._request_playback_stop("local_speech_start")
+                        self.playback_interrupted = True
+                elif not self.vad_event.is_set():
+                    self.playback_interrupted = False
+                    if self.play_audio_thread is None:
+                        self.vad_over_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+                        data_queue = queue.Queue()
+                        _consume_task = asyncio.create_task(self._consume_track(data_queue))
+                        play_stop_event.clear()
+                        self.play_stop_event = play_stop_event
+                        self.play_data_queue = data_queue
+                        self.play_audio_thread = threading.Thread(target=self.play_audio, args=(data_queue, play_stop_event, ), daemon=True)
+                        self.play_audio_thread.start()
                     pass
         except asyncio.CancelledError:
             if _consume_task is not None:
@@ -262,6 +346,8 @@ class Client:
                 if playback_debug:
                     print(f"stereo shape={audio_data.shape}")
                 audio_data = audio_data.tobytes()
+                if self.vad_event.is_set():
+                    continue
                 data_queue.put(audio_data)
                 await asyncio.sleep(0.001)
         except asyncio.CancelledError:
@@ -299,9 +385,13 @@ class Client:
             if play_stop_event.is_set():
                 break
             try:
-                data = audio_queue.get(timeout=1)
+                data = audio_queue.get(timeout=0.02)
             except queue.Empty:
                 continue
+            if play_stop_event.is_set():
+                break
+            playback_rms = _pcm16_rms(data)
+            self._maybe_log_first_playback_after_speech_end(playback_rms)
             if playback_debug:
                 print("audio data ready for playback")
             if auxiliary_stream is not None and aec_reference_write_first:

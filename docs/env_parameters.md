@@ -30,7 +30,7 @@
 
 ## 上传给云端 ASR 的音频
 
-`AUDIO_UPLOAD_CHANNEL_INDEX`：上传给云端的麦克风通道。当前推荐 `0`，使用 AEC 后较干净的通道。
+`AUDIO_UPLOAD_CHANNEL_INDEX`：上传给云端的麦克风通道。当前推荐 `1`，使用 AEC 后较干净的通道。
 
 `AUDIO_UPLOAD_GAIN`：上传音频增益。当前推荐 `3.0`。
 
@@ -40,7 +40,7 @@
 
 `VAD_FRAME_LENGTH`：VAD 每次处理的音频长度，单位 ms。FSMN VAD 常用 `100`。
 
-`VAD_CHANNEL_INDEX`：VAD 使用的麦克风通道。当前推荐 `0`。
+`VAD_CHANNEL_INDEX`：VAD 使用的麦克风通道。当前推荐 `1`。
 
 `VAD_GAIN`：VAD 前置增益。注意 `BARGE_IN_MIN_RMS` 比较的是增益后的 RMS。
 
@@ -70,7 +70,7 @@
 
 1. 先确认 `AUDIO_PORT`、`AUDIO_OUTPUT_PORT`、`AEC_REFERENCE_OUTPUT_PORT` 是否对应正确设备。
 2. 用 `python srcs/aec_probe.py` 验证 AEC reference 是否生效。
-3. 固定通道选择，当前推荐 `VAD_CHANNEL_INDEX=0`、`AUDIO_UPLOAD_CHANNEL_INDEX=0`。
+3. 固定通道选择，当前推荐 `VAD_CHANNEL_INDEX = 1`、`AUDIO_UPLOAD_CHANNEL_INDEX = 1`。
 4. 打开 `VAD_DEBUG=1`，观察正常说话和自播放时的 `vad_rms`。
 5. 先调 `VAD_GAIN`，让正常说话能稳定触发 VAD。
 6. 再调 `BARGE_IN_MIN_RMS`，过滤播放期间自触发。
@@ -101,7 +101,7 @@
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 播放时被自己打断 | AEC reference 是否生效、`VAD_CHANNEL_INDEX=0`、提高 `BARGE_IN_MIN_RMS` |
+| 播放时被自己打断 | AEC reference 是否生效、`VAD_CHANNEL_INDEX = 1`、提高 `BARGE_IN_MIN_RMS` |
 | 真人播放中打断不灵敏 | 降低 `BARGE_IN_MIN_RMS`，确认 `ALLOW_BARGE_IN_DURING_PLAYBACK=1` |
 | VAD 有触发但 ASR 为空 | `AUDIO_UPLOAD_CHANNEL_INDEX`、`AUDIO_UPLOAD_GAIN`、云端 `asr_empty_final` 日志 |
 | VAD 完全不触发 | `VAD_CHANNEL_INDEX`、`VAD_GAIN`、`VAD_DEBUG`、麦克风设备 index |
